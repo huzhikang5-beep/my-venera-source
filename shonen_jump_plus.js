@@ -1,0 +1,509 @@
+class ShonenJumpPlus extends ComicSource {
+  name = "少年ジャンプ＋";
+  key = "shonen_jump_plus";
+  version = "1.1.3";
+  minAppVersion = "1.2.1";
+  url =
+    "https://cdn.jsdelivr.net/gh/venera-app/venera-configs@main/shonen_jump_plus.js";
+
+  deviceId = this.generateDeviceId();
+  bearerToken = null;
+  userAccountId = null;
+  tokenExpiry = 0;
+
+  // 服务端按 UA 里的版本号做闸门，旧版本直接 410 UPDATE_REQUIRED，
+  // 兜底值必须是一个当前仍被接受的版本。
+  latestVersion = "4.0.45";
+
+  get headers() {
+    return {
+      "Origin": "https://shonenjumpplus.com",
+      "Referer": "https://shonenjumpplus.com/",
+      "X-Giga-Device-Id": this.deviceId,
+      "User-Agent": `ShonenJumpPlus-android/${this.latestVersion}`,
+    };
+  }
+
+  apiBase = `https://shonenjumpplus.com/api/v1`;
+  generateDeviceId() {
+    let result = "";
+    const chars = "0123456789abcdef";
+    for (let i = 0; i < 16; i++) {
+      result += chars[randomInt(0, chars.length - 1)];
+    }
+    return result;
+  }
+
+  async init() {
+    // 改用 iTunes lookup 的 JSON：apps.apple.com 的页面现在会 302，
+    // 原来的 whats-new__latest__version 正则取不到值，UA 停在旧版本上被 410 拒掉。
+    const url = "https://itunes.apple.com/lookup?id=875750302&country=jp";
+
+    const resp = await Network.get(url);
+
+    if (resp.status == 200) {
+      const version = JSON.parse(resp.body)?.results?.[0]?.version;
+      if (typeof version === "string" && version) {
+        this.latestVersion = version;
+      }
+    }
+  }
+
+  explore = [
+    {
+      title: "少年ジャンプ＋",
+      type: "singlePageWithMultiPart",
+      load: async () => {
+        await this.ensureAuth();
+
+        // HomeCacheable 接口目前固定返回空数组，改为抓取官网首页的综合排行榜。
+        const resp = await Network.get("https://shonenjumpplus.com/", this.headers);
+        if (resp.status !== 200) throw `Invalid status: ${resp.status}`;
+        const doc = new HtmlDocument(resp.body);
+        const nodes = doc.querySelectorAll("ol.total-ranking-list-pc li");
+        const entries = [];
+        for (const node of nodes) {
+          const link = node.querySelector("a");
+          const titleNode = node.querySelector("h3");
+          if (!link || !titleNode) continue;
+          const href = (link.attributes && link.attributes["href"]) || "";
+          const episodeId = href.split("/").pop();
+          if (!episodeId) continue;
+          entries.push({ episodeId, title: titleNode.text.trim() });
+        }
+        doc.dispose();
+
+        // 排行榜链接是剧集 id，需通过剧集接口换回系列 databaseId。
+        const comics = (await Promise.all(entries.map(async (entry) => {
+          try {
+            const res = await this.graphqlRequestWithQuery(
+              "EpisodeViewerConditionallyCacheable",
+              RankingSeriesQuery,
+              { episodeID: entry.episodeId },
+            );
+            const series = res?.data?.episode?.series;
+            if (!series) return null;
+            return new Comic({
+              id: series.databaseId,
+              title: series.title || entry.title,
+              cover: this.replaceCoverUrl(series.thumbnailUriTemplate),
+              description: series.description || "",
+              tags: [],
+            });
+          } catch (e) {
+            return null;
+          }
+        }))).filter((comic) => comic !== null);
+
+        const result = {};
+        result["総合ランキング"] = comics;
+        return result;
+      },
+    },
+  ];
+
+  search = {
+    load: async (keyword, _, page) => {
+      if (!this.bearerToken || Date.now() > this.tokenExpiry) {
+        await this.fetchBearerToken();
+      }
+
+      const operationName = "SearchResult";
+
+      const response = await this.graphqlRequest(operationName, {
+        keyword,
+      });
+      const edges = response?.data?.search?.edges || [];
+      const pageInfo = response?.data?.search?.pageInfo || {};
+
+      const comics = edges.map(({ node }) => {
+        const authors = (node.author?.name || "").split(/\s*\/\s*/).filter(
+          Boolean,
+        );
+        const cover = node.latestIssue?.thumbnailUriTemplate ||
+          node.thumbnailUriTemplate;
+        if (node.__typename === "Series") {
+          return new Comic({
+            id: node.databaseId,
+            title: node.title || "",
+            cover: this.replaceCoverUrl(cover),
+            description: node.description || "",
+            tags: authors,
+          });
+        }
+        if (node.__typename === "MagazineLabel") {
+          return new Comic({
+            id: node.databaseId,
+            title: node.title || "",
+            cover: this.replaceCoverUrl(cover),
+          });
+        }
+        return null;
+      }).filter(Boolean);
+
+      return {
+        comics,
+        maxPage: pageInfo.hasNextPage ? (page || 1) + 1 : (page || 1),
+        endCursor: pageInfo.endCursor,
+      };
+    },
+  };
+
+  comic = {
+    loadInfo: async (id) => {
+      await this.ensureAuth();
+      const seriesData = await this.fetchSeriesDetail(id);
+      const episodes = await this.fetchEpisodes(id);
+
+      const { chapters, latestPublishAt } = episodes.reduce(
+        (acc, ep) => ({
+          chapters: {
+            ...acc.chapters,
+            [ep.databaseId]: ep.title || "",
+          },
+          latestPublishAt:
+            ep.publishedAt && ep.publishedAt > acc.latestPublishAt
+              ? ep.publishedAt
+              : acc.latestPublishAt,
+        }),
+        { chapters: {}, latestPublishAt: "" },
+      );
+
+      const maxDate = latestPublishAt > seriesData.openAt
+        ? latestPublishAt
+        : seriesData.openAt;
+      const updateDate = new Date(new Date(maxDate) - 60 * 60 * 1000);
+      const authors = (seriesData.author?.name || "").split(/\s*\/\s*/).filter(
+        Boolean,
+      );
+
+      return new ComicDetails({
+        title: seriesData.title || "",
+        subtitle: authors.join(" / "),
+        cover: this.replaceCoverUrl(seriesData.thumbnailUriTemplate),
+        description: seriesData.description || "",
+        tags: {
+          "Author": authors,
+          "Update": [updateDate.toISOString().slice(0, 10)],
+        },
+        url: `https://shonenjumpplus.com/app/episode/${seriesData.publisherId}`,
+        chapters,
+      });
+    },
+
+    loadEp: async (comicId, epId) => {
+      await this.ensureAuth();
+      const episodeId = this.normalizeEpisodeId(epId);
+      const episodeData = await this.fetchEpisodePages(episodeId);
+
+      if (!this.isEpisodeAccessible(episodeData)) {
+        await this.handleEpisodePurchase(episodeData);
+        return this.comic.loadEp(comicId, epId);
+      }
+
+      return this.buildImageUrls(episodeData);
+    },
+
+    onImageLoad: (url) => {
+      const [cleanUrl, token] = url.split("?token=");
+      return {
+        url: cleanUrl,
+        headers: { "X-Giga-Page-Image-Auth": token },
+      };
+    },
+
+    onClickTag: (namespace, tag) => {
+      if (namespace === "Author") {
+        return {
+          action: "search",
+          keyword: `${tag}`,
+          param: null,
+        };
+      }
+      throw "Unsupported tag namespace: " + namespace;
+    },
+  };
+
+  async ensureAuth() {
+    if (!this.bearerToken || Date.now() > this.tokenExpiry) {
+      await this.fetchBearerToken();
+    }
+  }
+
+  async graphqlRequest(operationName, variables) {
+    return this.graphqlRequestWithQuery(
+      operationName,
+      GraphQLQueries[operationName],
+      variables,
+    );
+  }
+
+  async graphqlRequestWithQuery(operationName, query, variables) {
+    const payload = {
+      operationName,
+      variables,
+      query,
+    };
+    const response = await Network.post(
+      `${this.apiBase}/graphql?opname=${operationName}`,
+      {
+        ...this.headers,
+        "Authorization": `Bearer ${this.bearerToken}`,
+        "Accept": "application/json",
+        "X-APOLLO-OPERATION-NAME": operationName,
+        "Content-Type": "application/json",
+      },
+      JSON.stringify(payload),
+    );
+
+    if (response.status !== 200) throw `Invalid status: ${response.status}`;
+    return JSON.parse(response.body);
+  }
+
+  normalizeEpisodeId(epId) {
+    if (typeof epId === "object") return epId.id;
+    if (typeof epId === "string" && epId.includes("/")) {
+      return epId.split("/").pop();
+    }
+    return epId;
+  }
+
+  replaceCoverUrl(url) {
+    return (url || "").replace("{height}", "1500").replace(
+      "{width}",
+      "1500",
+    ) || "";
+  }
+
+  async fetchBearerToken() {
+    const response = await Network.post(
+      `${this.apiBase}/user_account/access_token`,
+      this.headers,
+      "",
+    );
+    const { access_token, user_account_id } = JSON.parse(
+      response.body,
+    );
+    this.bearerToken = access_token;
+    this.userAccountId = user_account_id;
+    this.tokenExpiry = Date.now() + 3600000;
+  }
+
+  async fetchSeriesDetail(id) {
+    const response = await this.graphqlRequest("SeriesDetail", { id });
+    return response?.data?.series || {};
+  }
+
+  async fetchEpisodes(id) {
+    const response = await this.graphqlRequest(
+      "SeriesDetailEpisodeList",
+      { id, episodeOffset: 0, episodeFirst: 1500, episodeSort: "NUMBER_ASC" },
+    );
+    const episodes = (response?.data?.series?.episodes?.edges || []).map(
+      (edge) => edge.node
+    );
+    return episodes;
+  }
+
+  async fetchEpisodePages(episodeId) {
+    const response = await this.graphqlRequest(
+      "EpisodeViewerConditionallyCacheable",
+      { episodeID: episodeId },
+    );
+    return response?.data?.episode || {};
+  }
+
+  isEpisodeAccessible({ purchaseInfo }) {
+    return purchaseInfo?.isFree || purchaseInfo?.hasPurchased ||
+      purchaseInfo?.hasRented;
+  }
+
+  async handleEpisodePurchase(episodeData) {
+    const { id, purchaseInfo } = episodeData;
+    const { purchasableViaOnetimeFree, rentable, unitPrice } = purchaseInfo ||
+      {};
+
+    if (purchasableViaOnetimeFree) await this.consumeOnetimeFree(id);
+    if (rentable) await this.rentChapter(id, unitPrice);
+  }
+
+  buildImageUrls({ pageImages, pageImageToken }) {
+    const validImages = pageImages.edges.flatMap((edge) => edge.node?.src)
+      .filter(Boolean);
+    return {
+      images: validImages.map((url) => `${url}?token=${pageImageToken}`),
+    };
+  }
+
+  async consumeOnetimeFree(episodeId) {
+    const response = await this.graphqlRequest("ConsumeOnetimeFree", {
+      input: { id: episodeId },
+    });
+    return response?.data?.consumeOnetimeFree?.isSuccess;
+  }
+
+  async rentChapter(episodeId, unitPrice, retryCount = 0) {
+    if (retryCount > 3) {
+      throw "Failed to rent chapter after multiple attempts.";
+    }
+    const response = await this.graphqlRequest("Rent", {
+      input: { id: episodeId, unitPrice },
+    });
+
+    if (response.errors?.[0]?.extensions?.code === "FAILED_TO_USE_POINT") {
+      await this.refreshAccount();
+      return this.rentChapter(episodeId, unitPrice, retryCount + 1);
+    }
+
+    this.userAccountId = response?.data?.rent?.userAccount?.databaseId;
+    return true;
+  }
+
+  async refreshAccount() {
+    this.deviceId = this.generateDeviceId();
+    this.bearerToken = this.userAccountId = null;
+    this.tokenExpiry = 0;
+    await this.fetchBearerToken();
+    await this.addUserDevice();
+  }
+
+  async addUserDevice() {
+    await this.graphqlRequest("AddUserDevice", {
+      input: {
+        deviceName: `Android ${21 + Math.floor(Math.random() * 14)}`,
+        modelName: `Device-${Math.random().toString(36).slice(2, 10)}`,
+        osName: `Android ${9 + Math.floor(Math.random() * 6)}`,
+      },
+    });
+    this.addUserDeviceCalled = true;
+  }
+}
+
+const GraphQLQueries = {
+  "SearchResult": `query SearchResult($after: String, $keyword: String!) {
+        search(after: $after, first: 50, keyword: $keyword, types: [SERIES]) {
+            pageInfo { hasNextPage endCursor }
+            edges {
+                node {
+                    __typename
+                    ... on Series { id databaseId title thumbnailUriTemplate author { name } description }
+                }
+            }
+        }
+    }`,
+  "SeriesDetail": `query SeriesDetail($id: String!) {
+        series(databaseId: $id) {
+            id databaseId title thumbnailUriTemplate
+            author { name }
+            description
+            hashtags serialUpdateScheduleLabel
+            openAt
+            publisherId
+        }
+    }`,
+  "SeriesDetailEpisodeList":
+    `query SeriesDetailEpisodeList($id: String!, $episodeOffset: Int, $episodeFirst: Int, $episodeSort: ReadableProductSorting) {
+        series(databaseId: $id) {
+            episodes: readableProducts(types: [EPISODE], first: $episodeFirst, offset: $episodeOffset, sort: $episodeSort) {
+                edges { node { __typename databaseId title ... on Episode { publishedAt } } }
+            }
+        }
+    }`,
+  "EpisodeViewerConditionallyCacheable":
+    `query EpisodeViewerConditionallyCacheable($episodeID: String!) {
+        episode(databaseId: $episodeID) {
+            id pageImages { edges { node { src } } } pageImageToken
+            purchaseInfo {
+                isFree hasPurchased hasRented
+                purchasableViaOnetimeFree rentable unitPrice
+            }
+        }
+    }`,
+  "ConsumeOnetimeFree":
+    `mutation ConsumeOnetimeFree($input: ConsumeOnetimeFreeInput!) {
+        consumeOnetimeFree(input: $input) { isSuccess }
+    }`,
+  "Rent": `mutation Rent($input: RentInput!) {
+        rent(input: $input) {
+            userAccount { databaseId }
+        }
+    }`,
+  "AddUserDevice": `mutation AddUserDevice($input: AddUserDeviceInput!) {
+        addUserDevice(input: $input) { isSuccess }
+    }`,
+  "HomeCacheable": `query HomeCacheable {
+    homeSections {
+      __typename
+      ...DailyRankingSection
+    }
+  }
+  fragment DesignSectionImage on DesignSectionImage {
+    imageUrl width height
+  }
+  fragment SerialInfoIcon on SerialInfo {
+    isOriginal isIndies
+  }
+  fragment DailyRankingSeries on Series {
+    id databaseId publisherId title
+    horizontalThumbnailUriTemplate: subThumbnailUri(type: HORIZONTAL_WITH_LOGO)
+    squareThumbnailUriTemplate: subThumbnailUri(type: SQUARE_WITHOUT_LOGO)
+    isNewOngoing supportsOnetimeFree
+    serialInfo {
+      __typename ...SerialInfoIcon
+      status isTrial
+    }
+    jamEpisodeWorkType
+  }
+  fragment DailyRankingItem on DailyRankingItem {
+    __typename
+    ... on DailyRankingValidItem {
+      product {
+        __typename
+        ... on Episode {
+          id databaseId publisherId commentCount
+          series {
+            __typename ...DailyRankingSeries
+          }
+        }
+        ... on SpecialContent {
+          publisherId linkUrl
+          series {
+            __typename ...DailyRankingSeries
+          }
+        }
+      }
+      badge { name label }
+      label rank viewCount
+    }
+    ... on DailyRankingInvalidItem {
+      publisherWorkId
+    }
+  }
+  fragment DailyRanking on DailyRanking {
+    date firstPositionSeriesId
+    items {
+      edges {
+        node {
+          __typename ...DailyRankingItem
+        }
+      }
+    }
+  }
+  fragment DailyRankingSection on DailyRankingSection {
+    title
+    titleImage {
+      __typename ...DesignSectionImage
+    }
+    dailyRankings {
+      ranking {
+        __typename ...DailyRanking
+      }
+    }
+  }`,
+};
+
+const RankingSeriesQuery = `query EpisodeViewerConditionallyCacheable($episodeID: String!) {
+  episode(databaseId: $episodeID) {
+    series { id databaseId title thumbnailUriTemplate description }
+  }
+}`;
